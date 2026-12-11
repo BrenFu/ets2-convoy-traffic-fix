@@ -1,0 +1,56 @@
+
+name: Independent Source Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout official v2.1 source
+        uses: actions/checkout@v4
+        with:
+          repository: Yarik124421/ets2-convoy-traffic-fix
+          ref: v2.1
+          path: source
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build DLL
+        shell: cmd
+        run: |
+          cd source
+          call build.bat "v2.1"
+
+      - name: Verify DLL
+        shell: pwsh
+        run: |
+          $dll = "source\build\convoy_traffic_fix.dll"
+
+          if (!(Test-Path $dll)) {
+            throw "DLL was not created!"
+          }
+
+          $exports = dumpbin /nologo /exports $dll | Out-String
+
+          if ($exports -notmatch 'scs_telemetry_init' -or
+              $exports -notmatch 'scs_telemetry_shutdown') {
+            throw "Required exports are missing!"
+          }
+
+          Get-FileHash $dll -Algorithm SHA256
+
+      - name: Upload independently built DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-build-v2.1
+          path: source/build/convoy_traffic_fix.dll
+          if-no-files-found: error
