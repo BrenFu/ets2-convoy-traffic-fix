@@ -6,6 +6,10 @@
 #include <cstring>
 #include <cwchar>
 
+// Force the two SCS telemetry entry points into the DLL export table.
+#pragma comment(linker, "/EXPORT:scs_telemetry_init")
+#pragma comment(linker, "/EXPORT:scs_telemetry_shutdown")
+
 #ifndef MOD_VERSION
 #define MOD_VERSION dev
 #endif
@@ -36,7 +40,3 @@ struct scs_telemetry_init_params_v100_t {
 };
 
 static constexpr uint32_t kExpectedTimeDateStamp = 0x6B1FC7B1u;
-static constexpr uint32_t kExpectedSizeOfImage = 0x039F9000u;
-
-static HMODULE g_self_module = nullptr;
-static uintptr_t g_exe_base = 0;
