@@ -69,8 +69,8 @@ namespace rva {
     static constexpr uintptr_t eval_lane_pose       = 0x012B7310; // mp_traffic_eval_lane_pose
 
     // Globals
-    static constexpr uintptr_t g_time_mgr_ptr       = 0x03714FF0; // g_mp_time_mgr_ptr (+2872 = uint64 us clock)
-    static constexpr uintptr_t g_overlap_mask       = 0x030AA8F0; // g_mp_traffic_overlap_mask
+    static constexpr uintptr_t g_time_mgr_ptr       = 0x037171A8; // located by RIP-relative reference in 1.62.4.2 sync_update; clock at +0xB38
+    static constexpr uintptr_t g_overlap_mask       = 0x030ACA98; // loaded by 1.62.4.2 overlap-check caller into R8D
 }
 
 // Verified prologues for ETS2 1.62.3.3 (all zero RIP-relative bytes)
@@ -802,16 +802,13 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
         return value;
     };
 
-    const uint64_t time_old = read_u64_rva(0x03714FF0);
-    const uint64_t time_new = read_u64_rva(0x03716830);
-    const uint32_t mask_old = read_u32_rva(0x030AA8F0);
-    const uint32_t mask_new = read_u32_rva(0x030AC130);
+    const uint64_t time_new = read_u64_rva(0x037171A8);
+    const uint32_t mask_new = read_u32_rva(0x030ACA98);
     log_msg(SCS_LOG_TYPE_message,
-            "DIAG globals time_mgr_old[0x3714FF0]=0x%016llX time_mgr_candidate[0x3716830]=0x%016llX",
-            static_cast<unsigned long long>(time_old), static_cast<unsigned long long>(time_new));
+            "DIAG xref globals time_mgr_ptr[0x37171A8]=0x%016llX",
+            static_cast<unsigned long long>(time_new));
     log_msg(SCS_LOG_TYPE_message,
-            "DIAG globals overlap_mask_old[0x30AA8F0]=0x%08X overlap_mask_candidate[0x30AC130]=0x%08X",
-            mask_old, mask_new);
+            "DIAG xref global overlap_mask[0x30ACA98]=0x%08X", mask_new);
 
     // The candidate time-manager pointer is only inspected if it points to a
     // committed, readable region. No hooks or game memory modifications occur.
@@ -822,7 +819,7 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
             mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
             (mbi.Protect & PAGE_GUARD) == 0) {
             log_msg(SCS_LOG_TYPE_message,
-                    "DIAG time_mgr_candidate target=0x%llX region=0x%llX size=0x%llX protect=0x%lX",
+                    "DIAG time_mgr_ptr target=0x%llX region=0x%llX size=0x%llX protect=0x%lX",
                     static_cast<unsigned long long>(time_mgr),
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)),
                     static_cast<unsigned long long>(mbi.RegionSize),
@@ -832,11 +829,11 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
             if (time_mgr <= region_end && 2880 <= region_end - time_mgr) {
                 uint64_t clock_us = 0;
                 std::memcpy(&clock_us, reinterpret_cast<const void*>(time_mgr + 2872), sizeof(clock_us));
-                log_msg(SCS_LOG_TYPE_message, "DIAG time_mgr_candidate clock_us_at_plus_2872=0x%016llX",
+                log_msg(SCS_LOG_TYPE_message, "DIAG time_mgr_ptr clock_us_at_plus_2872=0x%016llX",
                         static_cast<unsigned long long>(clock_us));
             }
         } else {
-            log_msg(SCS_LOG_TYPE_warning, "DIAG time_mgr_candidate target is not readable");
+            log_msg(SCS_LOG_TYPE_warning, "DIAG time_mgr_ptr target is not readable");
         }
     }
 

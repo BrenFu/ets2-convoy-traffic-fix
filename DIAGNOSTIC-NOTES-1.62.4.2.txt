@@ -1,0 +1,9 @@
+This is a diagnostic-only source update for ETS2 1.62.4.2.
+
+It does not install hooks or patch game code. It reads/logs candidate function bytes and two global addresses only.
+
+Static xref findings from eurotrucks2.exe:
+- g_mp_time_mgr_ptr: RVA 0x037171A8. In candidate mp_traffic_sync_update at RVA 0x012FA170, an instruction loads the qword at this RVA into R11 and reads [R11+0xB38]. 0xB38 is 2872, matching the original plugin's documented clock offset.
+- g_mp_traffic_overlap_mask: RVA 0x030ACA98. The overlap-check caller at RVA 0x0129CF50 loads this DWORD into R8D immediately before calling mp_traffic_check_box_overlap at RVA 0x01314A90.
+
+These are static cross-reference identifications. Run this diagnostic DLL in-game to confirm the globals are committed/readable and the time-manager pointer resolves to readable memory before building an active compatibility DLL.
