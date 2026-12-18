@@ -1,6 +1,10 @@
+
 name: ETS2 1.62.4.2 Global Sampling Diagnostic
 
 on:
+  push:
+    branches:
+      - "1.62.4.2_compat"
   workflow_dispatch:
 
 permissions:
