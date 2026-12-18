@@ -1,5 +1,4 @@
-
-name: Independent Source Build
+name: ETS2 1.62.4.2 Diagnostic Build
 
 on:
   workflow_dispatch:
@@ -12,11 +11,9 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout official v2.1 source
+      - name: Checkout this fork (not the upstream v2.1 tag)
         uses: actions/checkout@v4
         with:
-          repository: Yarik124421/ets2-convoy-traffic-fix
-          ref: v2.1
           path: source
 
       - name: Setup MSVC x64
@@ -24,33 +21,27 @@ jobs:
         with:
           arch: x64
 
-      - name: Build DLL
+      - name: Build diagnostic-only DLL
         shell: cmd
         run: |
           cd source
-          call build.bat "v2.1"
+          call build.bat "diag16242"
 
-      - name: Verify DLL
+      - name: Verify DLL and exports
         shell: pwsh
         run: |
           $dll = "source\build\convoy_traffic_fix.dll"
-
-          if (!(Test-Path $dll)) {
-            throw "DLL was not created!"
-          }
-
+          if (!(Test-Path $dll)) { throw "DLL was not created!" }
           $exports = dumpbin /nologo /exports $dll | Out-String
-
           if ($exports -notmatch 'scs_telemetry_init' -or
               $exports -notmatch 'scs_telemetry_shutdown') {
-            throw "Required exports are missing!"
+            throw "Required telemetry exports are missing!"
           }
-
           Get-FileHash $dll -Algorithm SHA256
 
-      - name: Upload independently built DLL
+      - name: Upload diagnostic-only DLL
         uses: actions/upload-artifact@v4
         with:
-          name: independent-build-v2.1
+          name: ets2-1.62.4.2-diagnostic-only
           path: source/build/convoy_traffic_fix.dll
           if-no-files-found: error
