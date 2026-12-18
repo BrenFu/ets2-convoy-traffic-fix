@@ -29,6 +29,35 @@ static constexpr scs_s32_t SCS_LOG_TYPE_message = 0;
 static constexpr scs_s32_t SCS_LOG_TYPE_warning = 1;
 static constexpr scs_s32_t SCS_LOG_TYPE_error = 2;
 
+extern "C" __declspec(dllexport)
+scs_result_t scs_telemetry_init(
+    const scs_u32_t version,
+    const scs_telemetry_init_params_v100_t* const params)
+{
+    if (version != SCS_TELEMETRY_VERSION_1_00 &&
+        version != SCS_TELEMETRY_VERSION_1_01) {
+        return SCS_RESULT_unsupported;
+    }
+
+    if (params) {
+        g_scs_log = params->common.log;
+    }
+
+    open_log_file();
+    g_exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+
+    log_msg(SCS_LOG_TYPE_message,
+            "ETS2 1.62.4.2 diagnostic-only; no hooks installed");
+
+    return SCS_RESULT_ok;
+}
+
+extern "C" __declspec(dllexport)
+void scs_telemetry_shutdown(void)
+{
+    close_log_file();
+}
+
 struct scs_sdk_init_params_v100_t {
     const char* game_id;
     const char* game_name;
