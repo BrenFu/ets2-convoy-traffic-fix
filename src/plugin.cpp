@@ -165,6 +165,8 @@ static std::atomic<bool>     g_fixes_enabled{true};
 static std::atomic<bool>     g_flush_deferred{false};
 static std::atomic<bool>     g_stop_hotkey_thread{false};
 static std::thread           g_hotkey_thread;
+static std::atomic<bool>     g_stop_diag_sampler{false};
+static std::thread           g_diag_sampler_thread;
 
 // Telemetry counters
 static std::atomic<uint64_t> g_cnt_blend_suppressed{0};
@@ -648,6 +650,91 @@ static void close_log_file() {
     }
 }
 
+// Read-only diagnostic helper. VirtualQuery checks that the complete range is
+// committed and readable; SEH catches a concurrent page change/unmap.
+static bool safe_read_memory(const uintptr_t address, void* out, const size_t size) {
+    if (!address || !out || !size || address > UINTPTR_MAX - size) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    const DWORD protection = mbi.Protect & 0xFF;
+    const bool readable = protection == PAGE_READONLY || protection == PAGE_READWRITE ||
+        protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ ||
+        protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    if (!readable) {
+        return false;
+    }
+    const uintptr_t region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (mbi.RegionSize > UINTPTR_MAX - region_start) {
+        return false;
+    }
+    const uintptr_t region_end = region_start + mbi.RegionSize;
+    if (address < region_start || address > region_end || size > region_end - address) {
+        return false;
+    }
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(address), size);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+static void diagnostic_sampler_proc() {
+    constexpr uint64_t kSampleIntervalMs = 5000;
+    constexpr unsigned kMaxSamples = 120; // ten minutes, then stop automatically
+    uint64_t previous_clock = 0;
+    bool have_previous_clock = false;
+    const uint64_t started = GetTickCount64();
+
+    for (unsigned sample = 0; sample < kMaxSamples &&
+         !g_stop_diag_sampler.load(std::memory_order_relaxed); ++sample) {
+        const uint64_t elapsed_ms = GetTickCount64() - started;
+        uint64_t time_mgr = 0;
+        uint32_t overlap_mask = 0;
+        uint64_t clock_us = 0;
+        const bool have_time_ptr = safe_read_memory(g_exe_base + 0x037171A8, &time_mgr, sizeof(time_mgr));
+        const bool have_mask = safe_read_memory(g_exe_base + 0x030ACA98, &overlap_mask, sizeof(overlap_mask));
+        bool have_clock = false;
+        if (have_time_ptr && time_mgr <= UINTPTR_MAX - 2872) {
+            have_clock = safe_read_memory(static_cast<uintptr_t>(time_mgr) + 2872, &clock_us, sizeof(clock_us));
+        }
+
+        if (have_clock && have_previous_clock) {
+            log_msg(SCS_LOG_TYPE_message,
+                    "DIAG SAMPLE n=%u elapsed_ms=%llu time_mgr=0x%016llX clock_us=0x%016llX delta_us=%lld overlap_mask=%s0x%08X",
+                    sample, static_cast<unsigned long long>(elapsed_ms),
+                    static_cast<unsigned long long>(time_mgr),
+                    static_cast<unsigned long long>(clock_us),
+                    static_cast<long long>(clock_us - previous_clock),
+                    have_mask ? "" : "unreadable/", overlap_mask);
+        } else {
+            log_msg(SCS_LOG_TYPE_message,
+                    "DIAG SAMPLE n=%u elapsed_ms=%llu time_mgr=%s0x%016llX clock_us=%s0x%016llX overlap_mask=%s0x%08X",
+                    sample, static_cast<unsigned long long>(elapsed_ms),
+                    have_time_ptr ? "" : "unreadable/",
+                    static_cast<unsigned long long>(time_mgr),
+                    have_clock ? "" : "unreadable/",
+                    static_cast<unsigned long long>(clock_us),
+                    have_mask ? "" : "unreadable/", overlap_mask);
+        }
+        if (have_clock) {
+            previous_clock = clock_us;
+            have_previous_clock = true;
+        }
+
+        if (sample + 1 < kMaxSamples &&
+            !g_stop_diag_sampler.load(std::memory_order_relaxed)) {
+            Sleep(static_cast<DWORD>(kSampleIntervalMs));
+        }
+    }
+    log_msg(SCS_LOG_TYPE_message, "DIAG sampler stopped (shutdown or ten-minute limit)");
+}
+
 // ============================================================================
 // Runtime Hotkey Thread: Ctrl + F9 toggles all fixes ON / OFF cleanly
 // ============================================================================
@@ -739,8 +826,8 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
     }
 
 #if CTF_DIAGNOSTIC_ONLY
-    // This build intentionally installs NO hooks. It only reads and logs candidate
-    // addresses so we can validate the 1.62.4.2 mapping before enabling any patches.
+    // Diagnostic-only: inspect candidate function bytes and sample the two
+    // candidate globals. No hooks are installed and no game memory is written.
     struct DiagTarget { const char* name; uintptr_t rva; };
     static const DiagTarget targets[] = {
         {"blend_update_candidate",         0x00AD72E0},
@@ -749,7 +836,7 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
         {"on_sync_mask_change_candidate",  0x0129DDA0},
         {"set_collision_active_candidate", 0x012DFFA0},
         {"net_detach_primary_candidate",   0x012F5C70},
-        {"net_detach_secondary_candidate", 0x012F5CC0},
+        {"net_detach_secondary_candidate",  0x012F5CC0},
         {"recreate_tasks_2to1_candidate",  0x0129E460},
         {"on_owner_change_ai_candidate",   0x0129D570},
         {"check_overlap_candidate",        0x01314A90},
@@ -758,18 +845,14 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
     };
 
     for (const auto& target : targets) {
+        uint8_t bytes[16]{};
         const uintptr_t address = g_exe_base + target.rva;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) ||
-            mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_NOACCESS) != 0 ||
-            (mbi.Protect & PAGE_GUARD) != 0) {
+        if (!safe_read_memory(address, bytes, sizeof(bytes))) {
             log_msg(SCS_LOG_TYPE_warning,
-                    "DIAG %s RVA=0x%08llX not readable/committed",
+                    "DIAG %s RVA=0x%08llX not safely readable",
                     target.name, static_cast<unsigned long long>(target.rva));
             continue;
         }
-        uint8_t bytes[16]{};
-        std::memcpy(bytes, reinterpret_cast<const void*>(address), sizeof(bytes));
         log_msg(SCS_LOG_TYPE_message,
                 "DIAG %s RVA=0x%08llX bytes="
                 "%02X %02X %02X %02X %02X %02X %02X %02X "
@@ -779,65 +862,28 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
     }
 
-    auto read_u64_rva = [](uintptr_t target_rva) -> uint64_t {
-        uint64_t value = 0;
-        const uintptr_t address = g_exe_base + target_rva;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
-            (mbi.Protect & PAGE_GUARD) == 0) {
-            std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
-        }
-        return value;
-    };
-    auto read_u32_rva = [](uintptr_t target_rva) -> uint32_t {
-        uint32_t value = 0;
-        const uintptr_t address = g_exe_base + target_rva;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
-            (mbi.Protect & PAGE_GUARD) == 0) {
-            std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
-        }
-        return value;
-    };
-
-    const uint64_t time_new = read_u64_rva(0x037171A8);
-    const uint32_t mask_new = read_u32_rva(0x030ACA98);
+    uint64_t time_mgr = 0;
+    uint32_t overlap_mask = 0;
+    const bool have_time_ptr = safe_read_memory(g_exe_base + 0x037171A8, &time_mgr, sizeof(time_mgr));
+    const bool have_mask = safe_read_memory(g_exe_base + 0x030ACA98, &overlap_mask, sizeof(overlap_mask));
     log_msg(SCS_LOG_TYPE_message,
-            "DIAG xref globals time_mgr_ptr[0x37171A8]=0x%016llX",
-            static_cast<unsigned long long>(time_new));
-    log_msg(SCS_LOG_TYPE_message,
-            "DIAG xref global overlap_mask[0x30ACA98]=0x%08X", mask_new);
+            "DIAG initial globals time_mgr_ptr=%s0x%016llX overlap_mask=%s0x%08X",
+            have_time_ptr ? "" : "unreadable/", static_cast<unsigned long long>(time_mgr),
+            have_mask ? "" : "unreadable/", overlap_mask);
 
-    // The candidate time-manager pointer is only inspected if it points to a
-    // committed, readable region. No hooks or game memory modifications occur.
-    const uintptr_t time_mgr = static_cast<uintptr_t>(time_new);
-    if (time_mgr) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(time_mgr), &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
-            (mbi.Protect & PAGE_GUARD) == 0) {
-            log_msg(SCS_LOG_TYPE_message,
-                    "DIAG time_mgr_ptr target=0x%llX region=0x%llX size=0x%llX protect=0x%lX",
-                    static_cast<unsigned long long>(time_mgr),
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)),
-                    static_cast<unsigned long long>(mbi.RegionSize),
-                    static_cast<unsigned long>(mbi.Protect));
-            const uintptr_t region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-            const uintptr_t region_end = region_start + mbi.RegionSize;
-            if (time_mgr <= region_end && 2880 <= region_end - time_mgr) {
-                uint64_t clock_us = 0;
-                std::memcpy(&clock_us, reinterpret_cast<const void*>(time_mgr + 2872), sizeof(clock_us));
-                log_msg(SCS_LOG_TYPE_message, "DIAG time_mgr_ptr clock_us_at_plus_2872=0x%016llX",
-                        static_cast<unsigned long long>(clock_us));
-            }
-        } else {
-            log_msg(SCS_LOG_TYPE_warning, "DIAG time_mgr_ptr target is not readable");
-        }
+    if (g_diag_sampler_thread.joinable()) {
+        g_stop_diag_sampler.store(true);
+        g_diag_sampler_thread.join();
     }
-
-    log_msg(SCS_LOG_TYPE_message, "DIAG complete: no hooks installed and no game code modified");
+    g_stop_diag_sampler.store(false);
+    try {
+        g_diag_sampler_thread = std::thread(diagnostic_sampler_proc);
+    } catch (...) {
+        log_msg(SCS_LOG_TYPE_error, "DIAG could not start sampler thread; no hooks installed");
+        return SCS_RESULT_ok;
+    }
+    log_msg(SCS_LOG_TYPE_message,
+            "DIAG sampling started: every 5 seconds for up to 10 minutes; no hooks installed and no game code modified");
     return SCS_RESULT_ok;
 #else
     g_fn_check_overlap       = reinterpret_cast<fn_check_overlap_t>(g_exe_base + rva::check_overlap);
@@ -897,6 +943,10 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
 
 extern "C" __declspec(dllexport)
 void scs_telemetry_shutdown(void) {
+    g_stop_diag_sampler.store(true);
+    if (g_diag_sampler_thread.joinable()) {
+        g_diag_sampler_thread.join();
+    }
     if (g_hooks_active) {
         g_stop_hotkey_thread.store(true);
         if (g_hotkey_thread.joinable()) {
