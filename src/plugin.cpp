@@ -49,8 +49,10 @@ struct scs_telemetry_init_params_v100_t {
 // ============================================================================
 // ETS2 1.62.3.3 PE fingerprint & RVAs (imagebase 0x140000000)
 // ============================================================================
-static constexpr uint32_t kExpectedTimeDateStamp = 0x6AF6FD2Fu;
-static constexpr uint32_t kExpectedSizeOfImage   = 0x039F8000u;
+// Diagnostic target: ETS2 1.62.4.2 (user-supplied executable fingerprint).
+static constexpr uint32_t kExpectedTimeDateStamp = 0x6B1FC7B1u;
+static constexpr uint32_t kExpectedSizeOfImage   = 0x039F9000u;
+#define CTF_DIAGNOSTIC_ONLY 1
 
 namespace rva {
     // Functions (named to match mp_traffic_* symbols)
@@ -724,7 +726,7 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
     g_exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     g_last_stats_ms.store(GetTickCount64());
 
-    log_msg(SCS_LOG_TYPE_message, "init %s (ETS2 1.62.3.3) exe_base=0x%llX",
+    log_msg(SCS_LOG_TYPE_message, "init %s (ETS2 1.62.4.2 diagnostic-only) exe_base=0x%llX",
             CTF_STR(MOD_VERSION), static_cast<unsigned long long>(g_exe_base));
 
     uint32_t tds = 0, soi = 0;
@@ -736,6 +738,111 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
         return SCS_RESULT_ok;
     }
 
+#if CTF_DIAGNOSTIC_ONLY
+    // This build intentionally installs NO hooks. It only reads and logs candidate
+    // addresses so we can validate the 1.62.4.2 mapping before enabling any patches.
+    struct DiagTarget { const char* name; uintptr_t rva; };
+    static const DiagTarget targets[] = {
+        {"blend_update_candidate",         0x00AD72E0},
+        {"blend_update_alternate",         0x00A1A880},
+        {"sync_update_candidate",          0x012FA170},
+        {"on_sync_mask_change_candidate",  0x0129DDA0},
+        {"set_collision_active_candidate", 0x012DFFA0},
+        {"net_detach_primary_candidate",   0x012F5C70},
+        {"net_detach_secondary_candidate", 0x012F5CC0},
+        {"recreate_tasks_2to1_candidate",  0x0129E460},
+        {"on_owner_change_ai_candidate",   0x0129D570},
+        {"check_overlap_candidate",        0x01314A90},
+        {"transform_local_pos_candidate",  0x013D11F0},
+        {"eval_lane_pose_candidate",       0x012B8B50}
+    };
+
+    for (const auto& target : targets) {
+        const uintptr_t address = g_exe_base + target.rva;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_NOACCESS) != 0 ||
+            (mbi.Protect & PAGE_GUARD) != 0) {
+            log_msg(SCS_LOG_TYPE_warning,
+                    "DIAG %s RVA=0x%08llX not readable/committed",
+                    target.name, static_cast<unsigned long long>(target.rva));
+            continue;
+        }
+        uint8_t bytes[16]{};
+        std::memcpy(bytes, reinterpret_cast<const void*>(address), sizeof(bytes));
+        log_msg(SCS_LOG_TYPE_message,
+                "DIAG %s RVA=0x%08llX bytes="
+                "%02X %02X %02X %02X %02X %02X %02X %02X "
+                "%02X %02X %02X %02X %02X %02X %02X %02X",
+                target.name, static_cast<unsigned long long>(target.rva),
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    }
+
+    auto read_u64_rva = [](uintptr_t target_rva) -> uint64_t {
+        uint64_t value = 0;
+        const uintptr_t address = g_exe_base + target_rva;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
+            (mbi.Protect & PAGE_GUARD) == 0) {
+            std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+        }
+        return value;
+    };
+    auto read_u32_rva = [](uintptr_t target_rva) -> uint32_t {
+        uint32_t value = 0;
+        const uintptr_t address = g_exe_base + target_rva;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
+            (mbi.Protect & PAGE_GUARD) == 0) {
+            std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+        }
+        return value;
+    };
+
+    const uint64_t time_old = read_u64_rva(0x03714FF0);
+    const uint64_t time_new = read_u64_rva(0x03716830);
+    const uint32_t mask_old = read_u32_rva(0x030AA8F0);
+    const uint32_t mask_new = read_u32_rva(0x030AC130);
+    log_msg(SCS_LOG_TYPE_message,
+            "DIAG globals time_mgr_old[0x3714FF0]=0x%016llX time_mgr_candidate[0x3716830]=0x%016llX",
+            static_cast<unsigned long long>(time_old), static_cast<unsigned long long>(time_new));
+    log_msg(SCS_LOG_TYPE_message,
+            "DIAG globals overlap_mask_old[0x30AA8F0]=0x%08X overlap_mask_candidate[0x30AC130]=0x%08X",
+            mask_old, mask_new);
+
+    // The candidate time-manager pointer is only inspected if it points to a
+    // committed, readable region. No hooks or game memory modifications occur.
+    const uintptr_t time_mgr = static_cast<uintptr_t>(time_new);
+    if (time_mgr) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(time_mgr), &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 &&
+            (mbi.Protect & PAGE_GUARD) == 0) {
+            log_msg(SCS_LOG_TYPE_message,
+                    "DIAG time_mgr_candidate target=0x%llX region=0x%llX size=0x%llX protect=0x%lX",
+                    static_cast<unsigned long long>(time_mgr),
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)),
+                    static_cast<unsigned long long>(mbi.RegionSize),
+                    static_cast<unsigned long>(mbi.Protect));
+            const uintptr_t region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            const uintptr_t region_end = region_start + mbi.RegionSize;
+            if (time_mgr <= region_end && 2880 <= region_end - time_mgr) {
+                uint64_t clock_us = 0;
+                std::memcpy(&clock_us, reinterpret_cast<const void*>(time_mgr + 2872), sizeof(clock_us));
+                log_msg(SCS_LOG_TYPE_message, "DIAG time_mgr_candidate clock_us_at_plus_2872=0x%016llX",
+                        static_cast<unsigned long long>(clock_us));
+            }
+        } else {
+            log_msg(SCS_LOG_TYPE_warning, "DIAG time_mgr_candidate target is not readable");
+        }
+    }
+
+    log_msg(SCS_LOG_TYPE_message, "DIAG complete: no hooks installed and no game code modified");
+    return SCS_RESULT_ok;
+#else
     g_fn_check_overlap       = reinterpret_cast<fn_check_overlap_t>(g_exe_base + rva::check_overlap);
     g_fn_transform_local_pos = reinterpret_cast<fn_transform_local_pos_t>(g_exe_base + rva::transform_local_pos);
     g_fn_eval_lane_pose      = reinterpret_cast<fn_eval_lane_pose_t>(g_exe_base + rva::eval_lane_pose);
@@ -788,6 +895,7 @@ scs_result_t scs_telemetry_init(const scs_u32_t version, const scs_telemetry_ini
     log_msg(SCS_LOG_TYPE_message,
             "all 8 hooks installed cleanly (fix_clean + sync328 + collision_guard_v2 + takeover_2to1_fix; Ctrl+F9 toggles ON/OFF)");
     return SCS_RESULT_ok;
+#endif // CTF_DIAGNOSTIC_ONLY
 }
 
 extern "C" __declspec(dllexport)
