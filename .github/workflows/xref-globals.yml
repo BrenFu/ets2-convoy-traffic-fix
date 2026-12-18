@@ -1,1 +1,42 @@
+name: ETS2 1.62.4.2 Global Sampling Diagnostic
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout the branch selected for this run
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build read-only diagnostic DLL
+        shell: cmd
+        run: call build.bat "diag16242sample"
+
+      - name: Verify DLL and telemetry exports
+        shell: pwsh
+        run: |
+          $dll = "build\convoy_traffic_fix.dll"
+          if (!(Test-Path $dll)) { throw "DLL was not created: $dll" }
+          $exports = dumpbin /nologo /exports $dll | Out-String
+          if ($exports -notmatch 'scs_telemetry_init' -or
+              $exports -notmatch 'scs_telemetry_shutdown') {
+            throw "Required telemetry exports are missing!"
+          }
+          Get-FileHash $dll -Algorithm SHA256
+
+      - name: Upload read-only diagnostic DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: ets2-1.62.4.2-global-sampling-diagnostic
+          path: build/convoy_traffic_fix.dll
+          if-no-files-found: error
