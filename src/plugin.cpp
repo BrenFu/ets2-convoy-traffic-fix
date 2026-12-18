@@ -210,6 +210,23 @@ static void log_msg(scs_s32_t scs_level, const char* fmt, ...) {
     }
 }
 
+static void log_file_msg(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    std::lock_guard<std::mutex> lk(g_log_mtx);
+    if (g_log_file) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        std::fprintf(g_log_file, "[%02u:%02u:%02u.%03u] %s\n",
+                     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
+        std::fflush(g_log_file);
+    }
+}
+
 static void maybe_log_periodic_stats() {
     uint64_t now = GetTickCount64();
     uint64_t prev = g_last_stats_ms.load(std::memory_order_relaxed);
@@ -705,7 +722,7 @@ static void diagnostic_sampler_proc() {
         }
 
         if (have_clock && have_previous_clock) {
-            log_msg(SCS_LOG_TYPE_message,
+            log_file_msg(SCS_LOG_TYPE_message,
                     "DIAG SAMPLE n=%u elapsed_ms=%llu time_mgr=0x%016llX clock_us=0x%016llX delta_us=%lld overlap_mask=%s0x%08X",
                     sample, static_cast<unsigned long long>(elapsed_ms),
                     static_cast<unsigned long long>(time_mgr),
@@ -713,7 +730,7 @@ static void diagnostic_sampler_proc() {
                     static_cast<long long>(clock_us - previous_clock),
                     have_mask ? "" : "unreadable/", overlap_mask);
         } else {
-            log_msg(SCS_LOG_TYPE_message,
+            log_file_msg(SCS_LOG_TYPE_message,
                     "DIAG SAMPLE n=%u elapsed_ms=%llu time_mgr=%s0x%016llX clock_us=%s0x%016llX overlap_mask=%s0x%08X",
                     sample, static_cast<unsigned long long>(elapsed_ms),
                     have_time_ptr ? "" : "unreadable/",
@@ -732,7 +749,7 @@ static void diagnostic_sampler_proc() {
             Sleep(static_cast<DWORD>(kSampleIntervalMs));
         }
     }
-    log_msg(SCS_LOG_TYPE_message, "DIAG sampler stopped (shutdown or ten-minute limit)");
+    log_file_msg(SCS_LOG_TYPE_message, "DIAG sampler stopped (shutdown or ten-minute limit)");
 }
 
 // ============================================================================
